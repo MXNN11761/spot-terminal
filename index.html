@@ -86,7 +86,7 @@
 
 <script type="text/babel" data-presets="react">
 const { useState, useEffect, useCallback, useRef } = React;
-const VERSION = "v3.0";
+const VERSION = "v3.2";
 
 /* ============================== ICONS (SVG thuần, không phụ thuộc thư viện) ============================== */
 function Icon({ name, size = 14, color = "currentColor" }) {
@@ -235,6 +235,43 @@ function computeBollCycleStats(klines) {
   }
   if (!durationsMin.length) return null;
   return { avgMinutes: durationsMin.reduce((a, b) => a + b, 0) / durationsMin.length, count: durationsMin.length };
+}
+
+// v3.1: thống kê "chạm biên trên BOLL rồi quay đầu" trên chính dữ liệu nến đang có (chỉ nhìn lịch sử, không nhìn trước).
+// Mỗi lần nến có đỉnh chạm/vượt biên trên = 1 sự kiện. Trong `lookAhead` nến tiếp theo:
+//  - QUAY ĐẦU: có nến đóng cửa dưới đường giữa BOLL;
+//  - TIẾP DIỄN: không quay đầu (giá giữ trên đường giữa).
+// Đo mức lùi sâu nhất (so với biên trên tại lúc chạm) và mức vượt cao nhất. Chỉ là thống kê mô tả quá khứ — KHÔNG phải xác suất đảm bảo.
+function computeBollReversalStats(klines, lookAhead = 4) {
+  if (!klines || klines.length < 40) return null;
+  const closes = klines.map((k) => k.close);
+  const bb = bollingerCalc(closes, 20, 2);
+  const n = klines.length;
+  let touches = 0, reversals = 0, sumPullback = 0, sumExtension = 0, continues = 0;
+  let i = 20;
+  while (i < n - lookAhead - 1) {
+    const up = bb.upper[i];
+    if (up != null && klines[i].high >= up) {
+      let reversed = false, minLow = Infinity, maxHigh = klines[i].high;
+      for (let j = i + 1; j <= i + lookAhead; j++) {
+        if (klines[j].low < minLow) minLow = klines[j].low;
+        if (klines[j].high > maxHigh) maxHigh = klines[j].high;
+        if (bb.mid[j] != null && closes[j] < bb.mid[j]) reversed = true;
+      }
+      touches++;
+      sumPullback += ((minLow - up) / up) * 100; // luôn <= 0 nếu giá lùi dưới biên trên
+      if (reversed) reversals++;
+      else { continues++; sumExtension += ((maxHigh - up) / up) * 100; }
+      i += lookAhead + 1; // tránh đếm trùng cùng 1 đợt chạm biên trên
+    } else { i++; }
+  }
+  if (touches < 3) return { touches, lowSample: true, lookAhead };
+  return {
+    touches, lookAhead, lowSample: touches < 6,
+    reversalRate: reversals / touches,
+    avgPullbackPct: sumPullback / touches,
+    avgExtensionPct: continues ? sumExtension / continues : 0,
+  };
 }
 /* v1.25: nhận diện mẫu nến đảo chiều tại nến i — chỉ dùng nến i và i-1 (không nhìn tương lai, an toàn
    cho backtest). Định nghĩa toán học rõ ràng, không suy diễn theo "hình dạng nhìn bằng mắt":
@@ -620,7 +657,10 @@ function analyzeSymbol(klines) {
   // hiển thị số cho hướng không giao dịch được sẽ gây hiểu nhầm (đây chính là lỗi đã xảy ra ở v1.4: target < entry
   // dù nhãn ghi "chốt lời"). Khi không phải LONG, stop/target/rr trả về null để giao diện tự ẩn đúng cách.
 
-  return { price, score, momentumCore, overheated, confidence, direction, reasons, entry, stop, target, rr, pctTarget, pctStop, support, resistance, curRsi, volRatio, curAtr, estHoldBars, isReferenceOnly };
+  // v3.1: bbUpper/bbUpperPct/targetAboveBand chỉ để HIỂN THỊ dự ước (không tham gia điểm số/ngưỡng → backtest giữ nguyên).
+  const bbUpperPct = (bbUpper && bbUpper > price) ? +(((bbUpper - price) / price) * 100).toFixed(2) : null;
+  const targetAboveBand = !!(target != null && bbUpper && target > bbUpper);
+  return { price, score, momentumCore, overheated, confidence, direction, reasons, entry, stop, target, rr, pctTarget, pctStop, support, resistance, curRsi, volRatio, curAtr, estHoldBars, isReferenceOnly, bbUpper: bbUpper || null, bbUpperPct, targetAboveBand };
 }
 
 /* ============================== BACKTEST ENGINE ==============================
@@ -1133,7 +1173,7 @@ function CryptoTerminal() {
       if (!result) throw new Error("Không đủ dữ liệu nến để phân tích.");
       const rangePct24h = ticker24h ? ((+ticker24h.highPrice - +ticker24h.lowPrice) / +ticker24h.lastPrice) * 100 : null;
       const estHoldMinutes = result.estHoldBars != null ? result.estHoldBars * (INTERVAL_MINUTES[interval] || 15) : null;
-      setAnalysis({ symbol, interval, rangePct24h, estHoldMinutes, ...result });
+      setAnalysis({ symbol, interval, rangePct24h, estHoldMinutes, bollReversal: computeBollReversalStats(klines), ...result });
     } catch (e) { setAnalyzeError(e.message || `Không lấy được dữ liệu cho ${symbol}. Kiểm tra lại mã coin (vd BTC, ETH, SOL).`); }
     setAnalyzing(false);
   }, []);
@@ -1225,28 +1265,35 @@ function CryptoTerminal() {
         if (t) poolMap[sym] = { symbol: sym, lastPrice: +t.lastPrice, highPrice: +t.highPrice, lowPrice: +t.lowPrice, quoteVolume: +t.quoteVolume };
       });
       topVolume.forEach((t) => { if (!poolMap[t.symbol]) poolMap[t.symbol] = t; });
+      // v3.1: lấy Top 20 khối lượng OKX TRƯỚC khi dựng danh sách ứng viên, để coin Top 20 của OKX nhưng KHÔNG nằm
+      // trong top-30 Binance cũng được đưa vào nguồn quét (v3.0 bỏ sót nhóm này). Giá/biên độ lấy từ số liệu OKX
+      // (last/high24h/low24h/volCcy24h); nến vẫn lấy từ Binance — coin không có cặp USDT trên Binance sẽ tự bị bỏ qua ở bước nến.
+      const binanceTop20 = topVolume.slice(0, 20).map((t) => t.symbol);
+      const binanceTop20Set = new Set(binanceTop20);
+      let okxTop20 = [];
+      let okxOk = false;
+      const okxData = {};
+      try {
+        const rawOkx = await fetchOkxAllTickers();
+        const okxSorted = rawOkx
+          .filter((t) => t.instId && t.instId.endsWith("-USDT") && !STABLE_OR_LEVERAGED_RE.test(t.instId.replace("-", "")))
+          .map((t) => ({ symbol: t.instId.replace("-", ""), quoteVolume: +t.volCcy24h || 0, lastPrice: +t.last, highPrice: +t.high24h, lowPrice: +t.low24h }))
+          .sort((a, b) => b.quoteVolume - a.quoteVolume)
+          .slice(0, 20);
+        okxTop20 = okxSorted.map((t) => t.symbol);
+        okxSorted.forEach((t) => { okxData[t.symbol] = t; });
+        okxOk = okxTop20.length > 0;
+      } catch (e) { /* OKX lỗi — bỏ qua điều kiện mở rộng phía OKX lượt này, không chặn luồng quét chính */ }
+      const okxTop20Set = new Set(okxTop20);
+      okxTop20.forEach((sym) => { if (!poolMap[sym] && okxData[sym]) poolMap[sym] = okxData[sym]; });
+      setDayTradeDiag((prev) => ({ poolSize: 0, inRangeCount: 0, volumeExceptionCount: 0, checkedCount: 0, longCount: 0, breakoutCount: 0, nearMiss: [], strongWatch: [], ...(prev || {}), volTop20: { binance: binanceTop20, okx: okxTop20 } }));
+
       const pool = Object.values(poolMap).filter((t) => t.lastPrice > 0 && t.highPrice > 0 && t.lowPrice > 0);
       const poolWithRange = pool.map((t) => ({ ...t, rangePct: ((t.highPrice - t.lowPrice) / t.lastPrice) * 100 }));
       const candidatesInRange = poolWithRange.filter((t) => t.rangePct >= rangeMin && t.rangePct <= rangeMax);
 
-      // v3.0: điều kiện mở rộng — biên độ 24h VƯỢT ngưỡng trên (>{rangeMax}%) vẫn dễ bị bộ lọc 5-10%
-      // bỏ sót dù tín hiệu tốt (coin tăng mạnh). Nếu coin đó nằm trong Top 20 khối lượng giao dịch của
-      // Binance HOẶC OKX (thanh khoản thật sự lớn, không phải biến động ảo), vẫn đưa vào danh sách —
-      // nhưng đánh dấu rõ ràng (admittedViaVolumeException) để phân biệt với coin đạt chuẩn biên độ bình thường.
-      const binanceTop20Set = new Set(topVolume.slice(0, 20).map((t) => t.symbol));
-      let okxTop20Set = new Set();
-      try {
-        const rawOkx = await fetchOkxAllTickers();
-        okxTop20Set = new Set(
-          rawOkx
-            .filter((t) => t.instId && t.instId.endsWith("-USDT") && !STABLE_OR_LEVERAGED_RE.test(t.instId.replace("-", "")))
-            .map((t) => ({ symbol: t.instId.replace("-", ""), vol: +t.volCcy24h || 0 }))
-            .sort((a, b) => b.vol - a.vol)
-            .slice(0, 20)
-            .map((t) => t.symbol)
-        );
-      } catch (e) { /* OKX lỗi — bỏ qua điều kiện mở rộng lượt này, không chặn luồng quét chính */ }
-
+      // v3.0: điều kiện mở rộng — biên độ 24h VƯỢT ngưỡng trên mà coin nằm trong Top 20 khối lượng Binance HOẶC OKX
+      // thì vẫn được xét, đánh dấu rõ (admittedViaVolumeException) để phân biệt với điều kiện lọc chuẩn.
       const volumeExceptionCandidates = poolWithRange
         .filter((t) => t.rangePct > rangeMax)
         .filter((t) => binanceTop20Set.has(t.symbol) || okxTop20Set.has(t.symbol))
@@ -1284,13 +1331,27 @@ function CryptoTerminal() {
       const breakouts = allChecked.filter((r) => r.direction.includes("NÓNG"));
       let final = includeBreakout ? [...longs, ...breakouts] : longs;
       final.sort((a, b) => b.quoteVolume - a.quoteVolume);
-      final = final.slice(0, 5);
+      // v3.1: giới hạn 5 dòng KHÔNG được đẩy mất coin LONG thuộc diện ngoại lệ Top 20 khối lượng (giữ đủ, tối đa 3 dòng thêm).
+      const topFive = final.slice(0, 5);
+      const extraExceptionLongs = final.slice(5).filter((r) => r.admittedViaVolumeException).slice(0, 3);
+      final = [...topFive, ...extraExceptionLongs];
 
       // v2.5: hạng "Khá" — điểm 2.5-3.5 (chưa đạt ngưỡng LONG ≥3.5) nhưng vẫn đạt target tối thiểu —
       // hiển thị MINH BẠCH, tách riêng, ghi rõ độ tin cậy thấp hơn, để người dùng TỰ quyết định thay vì
       // tool âm thầm ẩn đi mọi thứ dưới ngưỡng.
       const tier2 = allChecked
         .filter((r) => r.direction === "TRUNG LẬP" && r.score >= 2.5 && r.score < 3.5 && r.pctTarget != null && r.pctTarget >= minTargetPct)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5);
+
+      // v3.1: coin biên độ vượt ngưỡng nhưng thuộc Top 20 khối lượng Binance/OKX mà CHƯA đủ điều kiện LONG
+      // (thường là TRUNG LẬP hoặc BREAKOUT NÓNG vì sau nhịp tăng mạnh RSI/BOLL bị phạt "quá mua") — trước đây bị ẩn hoàn toàn,
+      // nên người dùng thấy list "thiếu coin mạnh" dù đã có điều kiện bổ sung. Giờ hiện RIÊNG, ghi đúng trạng thái thật,
+      // KHÔNG tính là khuyến nghị mua (chỉ theo dõi). Loại coin ở trạng thái TRÁNH.
+      const inFinal = new Set(final.map((r) => r.symbol));
+      const inTier2 = new Set(tier2.map((r) => r.symbol));
+      const strongWatch = allChecked
+        .filter((r) => r.admittedViaVolumeException && !inFinal.has(r.symbol) && !inTier2.has(r.symbol) && !r.direction.includes("TRÁNH"))
         .sort((a, b) => b.score - a.score)
         .slice(0, 5);
 
@@ -1301,16 +1362,20 @@ function CryptoTerminal() {
           try {
             const klines1h = await fetchBinanceKlines(r.symbol, "1h", 200);
             r.bollCycle1h = computeBollCycleStats(klines1h);
-            if (r.interval === "1h") { r.bollCycleScan = r.bollCycle1h; }
-            else { try { const klinesScan = await fetchBinanceKlines(r.symbol, r.interval, 200); r.bollCycleScan = computeBollCycleStats(klinesScan); } catch (e2) { r.bollCycleScan = null; } }
-          } catch (e) { r.bollCycle1h = null; r.bollCycleScan = null; }
+            let klinesScan = klines1h;
+            if (r.interval !== "1h") { try { klinesScan = await fetchBinanceKlines(r.symbol, r.interval, 200); r.bollCycleScan = computeBollCycleStats(klinesScan); } catch (e2) { r.bollCycleScan = null; klinesScan = null; } }
+            else { r.bollCycleScan = r.bollCycle1h; }
+            // v3.1: thống kê chạm biên trên BOLL rồi quay đầu trên đúng khung đã kích hoạt tín hiệu.
+            r.bollReversal = klinesScan ? computeBollReversalStats(klinesScan) : null;
+          } catch (e) { r.bollCycle1h = null; r.bollCycleScan = null; r.bollReversal = null; }
         }
       }
       await attachBollCycles(final);
       await attachBollCycles(tier2);
+      await attachBollCycles(strongWatch);
 
       const nearMiss = [...allChecked].filter((r) => r.direction !== "LONG").sort((a, b) => b.score - a.score).slice(0, 3);
-      setDayTradeDiag({ poolSize: pool.length, inRangeCount: candidatesInRange.length, volumeExceptionCount: volumeExceptionCandidates.length, checkedCount: allChecked.length, longCount: longs.length, breakoutCount: breakouts.length, nearMiss });
+      setDayTradeDiag({ poolSize: pool.length, inRangeCount: candidatesInRange.length, volumeExceptionCount: volumeExceptionCandidates.length, checkedCount: allChecked.length, longCount: longs.length, breakoutCount: breakouts.length, nearMiss, strongWatch, okxOk, volTop20: { binance: binanceTop20, okx: okxTop20 } });
       setDayTradeResults(final);
       setDayTradeTier2(tier2);
     } catch (e) { setDayTradeError(e.message || "Lỗi quét danh sách giao dịch trong ngày."); }
@@ -1573,7 +1638,43 @@ function CryptoTerminal() {
 /* v1.13: card gợi ý giao dịch trong ngày — DÙNG CHUNG cho cả tab Tổng quan và tab Kế hoạch hành động,
    để không còn tình trạng 2 tab hiện 2 danh sách khác nhau. Bấm "Phân tích" luôn khóa khung 15m —
    đúng khung đã dùng để lọc coin này vào danh sách, đảm bảo số liệu không bị lệch khi xem chi tiết. */
+// v3.1: dự ước theo kịch bản chạm biên trên BOLL rồi có thể quay đầu (thay vì chỉ giả định đi thẳng một chiều lên target).
+// Chỉ dùng thống kê mô tả lịch sử của chính coin/khung đó — KHÔNG phải cam kết hay xác suất đảm bảo.
+function BollScenarioNote({ t, plannedCapital }) {
+  const rev = t.bollReversal;
+  const atOrAboveBand = !!(t.bbUpper && t.price != null && t.price >= t.bbUpper);
+  const n = t.estHoldBars;
+  const barMin = INTERVAL_MINUTES[t.interval] || 15;
+  // Mô hình đi zigzag (dao động ngẫu nhiên): quãng đường d với biến động ~ATR/nến cần khoảng (d/ATR)^2 nến,
+  // thay vì d/ATR nến như giả định đi thẳng một chiều.
+  const zigzagBars = n != null ? Math.max(n + 1, n * n) : null;
+  if (t.bbUpperPct == null && !rev && !atOrAboveBand && n == null) return null;
+  const goodSample = rev && !rev.lowSample && rev.reversalRate != null;
+  return (
+    <div style={{ fontSize: 11.5, color: C.textFaint, paddingLeft: 24, display: "flex", flexDirection: "column", gap: 2, borderLeft: `2px solid ${C.amber}55`, marginLeft: 24 }}>
+      <span style={{ color: C.textDim }}>Dự ước theo kịch bản chạm biên trên BOLL (giá có thể quay đầu, không chỉ đi thẳng lên):</span>
+      {atOrAboveBand && (
+        <span style={{ color: C.amber }}>• Giá đang ở/trên biên trên BOLL — đây là vùng dễ quay đầu nhất, mua đuổi tại đây rủi ro cao.</span>
+      )}
+      {n != null && (
+        <span>• Thời gian tới target: đi thẳng một chiều {formatDuration(n * barMin)} · nếu đi zigzag / chạm biên rồi quay lại (thực tế hay gặp hơn) {formatDuration(zigzagBars * barMin)}.</span>
+      )}
+      {t.bbUpperPct != null && (
+        <span>• Biên trên BOLL cách giá +{t.bbUpperPct}% → nếu chốt tại biên trên: +{usd(plannedCapital * t.bbUpperPct / 100)}{t.targetAboveBand ? " · Target đang nằm TRÊN biên trên: cần phá vỡ biên, dễ bị quay đầu trước khi tới target — cân nhắc chốt một phần ở biên trên." : ""}</span>
+      )}
+      {goodSample ? (
+        <span>• Lịch sử {rev.touches} lần chạm biên trên (khung {t.interval}): quay đầu về dưới đường giữa {Math.round(rev.reversalRate * 100)}% số lần, lùi sâu TB {rev.avgPullbackPct.toFixed(1)}% (≈ -{usd(Math.abs(plannedCapital * rev.avgPullbackPct / 100))} trên vốn dự kiến) trong {rev.lookAhead} nến; các lần còn lại tiếp diễn thêm TB +{rev.avgExtensionPct.toFixed(1)}%.</span>
+      ) : (
+        <span>• Chưa đủ mẫu chạm biên trên trong dữ liệu khung {t.interval} ({rev ? rev.touches : 0} lần) để thống kê quay đầu đáng tin — coi chừng giả định đi thẳng một chiều.</span>
+      )}
+      {goodSample && rev.lowSample === false && rev.touches < 10 && <span>• Mẫu còn nhỏ ({rev.touches} lần) — chỉ mang tính tham khảo.</span>}
+    </div>
+  );
+}
+
 function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinInput, setTab, runAnalysis, onOverviewTab, diag, includeBreakout, setIncludeBreakout, rangeMin, setRangeMin, rangeMax, setRangeMax, minTargetPct, setMinTargetPct, scanInterval, setScanInterval, plannedCapital, setPlannedCapital }) {
+  const watch = (diag && diag.strongWatch) || [];
+  const okxDown = !!(diag && diag.okxOk === false && !scanning); // v3.1: coin Top 20 khối lượng vượt biên độ nhưng chưa đạt LONG — chỉ theo dõi
   function renderRow(t, idx, muted) {
     const hasPlan = (t.direction === "LONG" || t.direction === "TRUNG LẬP") && t.pctTarget != null && t.pctStop != null;
     const expectedProfit = hasPlan ? plannedCapital * (t.pctTarget / 100) : null;
@@ -1588,10 +1689,17 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
             <Pill tone="blue">Khung {t.interval}</Pill>
-            <Pill tone={t.direction === "LONG" ? "bull" : muted ? "amber" : "amber"}>{muted ? "KHÁ" : t.direction} · {t.confidence}%</Pill>
+            <Pill tone={t.direction === "LONG" ? "bull" : muted ? "amber" : "amber"}>{muted === true ? "KHÁ" : t.direction} · {t.confidence}%</Pill>
             {t.admittedViaVolumeException && <Pill tone="blue">Top 20 Vol {t.volumeExceptionExchange}</Pill>}
           </div>
         </div>
+        {muted === "watch" && (
+          <div style={{ fontSize: 11.5, color: C.amber, paddingLeft: 24 }}>
+            {t.direction === "LONG"
+              ? <>Chỉ THEO DÕI — đạt LONG nhưng target {t.pctTarget != null ? `+${t.pctTarget}%` : "—"} thấp hơn mức tối thiểu {minTargetPct}% bạn đặt. Không phải khuyến nghị mua.</>
+              : <>Chỉ THEO DÕI — chưa đạt điều kiện LONG (điểm {t.score.toFixed(1)}/7, cần ≥3.5). Không phải khuyến nghị mua.</>}
+          </div>
+        )}
         {t.admittedViaVolumeException && (
           <div style={{ fontSize: 11.5, color: C.blue, paddingLeft: 24, fontStyle: "italic" }}>
             Ghi chú: biên độ 24h {t.rangePct.toFixed(1)}% vượt ngưỡng lọc chuẩn — coin này vẫn được đưa vào vì nằm trong Top 20 khối lượng giao dịch trên {t.volumeExceptionExchange}, không phải do đạt điều kiện biên độ thông thường.
@@ -1606,17 +1714,18 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
           <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12.5, fontFamily: "'JetBrains Mono', monospace", paddingLeft: 24 }}>
             <span>Vốn {usd(plannedCapital)}</span>
             <span style={{ color: C.bull }}>Nếu đúng kịch bản: +{usd(expectedProfit)} ({t.pctTarget > 0 ? "+" : ""}{t.pctTarget}%)</span>
-            <span style={{ color: C.bear }}>Nếu chạm stop: {usd(expectedLoss)} ({t.pctStop}%)</span>
+            <span style={{ color: C.bear }}>Nếu chạm stop: -{usd(Math.abs(expectedLoss))} ({t.pctStop}%)</span>
           </div>
         ) : (
           <div style={{ fontSize: 12, color: C.textFaint, paddingLeft: 24 }}>BREAKOUT NÓNG chưa có entry/target cụ thể — không tính được lời/lỗ dự kiến.</div>
         )}
         <div style={{ fontSize: 11.5, color: C.textFaint, paddingLeft: 24, display: "flex", flexDirection: "column", gap: 2 }}>
-          <span>Chu kỳ BOLL 1H cố định (TB 7 ngày): {t.bollCycle1h === undefined ? "đang tính..." : t.bollCycle1h ? `~${formatDuration(t.bollCycle1h.avgMinutes)} từ LB→UB (${t.bollCycle1h.count} chu kỳ)` : "chưa có chu kỳ hoàn chỉnh trong 7 ngày qua"}</span>
+          <span>Chu kỳ BOLL 1H cố định (TB 7 ngày): {t.bollCycle1h === undefined ? "đang tính..." : t.bollCycle1h ? `${formatDuration(t.bollCycle1h.avgMinutes)} từ LB→UB (${t.bollCycle1h.count} chu kỳ)` : "chưa có chu kỳ hoàn chỉnh trong 7 ngày qua"}</span>
           {t.interval !== "1h" && (
-            <span>Chu kỳ BOLL khung {t.interval} (khung đã kích hoạt tín hiệu này, TB 7 ngày): {t.bollCycleScan === undefined ? "đang tính..." : t.bollCycleScan ? `~${formatDuration(t.bollCycleScan.avgMinutes)} từ LB→UB (${t.bollCycleScan.count} chu kỳ)` : "chưa có chu kỳ hoàn chỉnh trong 7 ngày qua"}</span>
+            <span>Chu kỳ BOLL khung {t.interval} (khung đã kích hoạt tín hiệu này, TB 7 ngày): {t.bollCycleScan === undefined ? "đang tính..." : t.bollCycleScan ? `${formatDuration(t.bollCycleScan.avgMinutes)} từ LB→UB (${t.bollCycleScan.count} chu kỳ)` : "chưa có chu kỳ hoàn chỉnh trong 7 ngày qua"}</span>
           )}
         </div>
+        {hasPlan && <BollScenarioNote t={t} plannedCapital={plannedCapital} />}
         <button className="tt-btn" onClick={() => { setCoinInput(t.symbol.replace("USDT", "")); if (onOverviewTab) setTab("action"); runAnalysis(t.symbol.replace("USDT", ""), t.interval); }}
           style={{ marginTop: 2, width: "100%", background: "transparent", border: `1px solid ${muted ? C.amber : C.border}`, borderRadius: 8, color: muted ? C.amber : C.blue, fontSize: 13, fontWeight: 600, padding: "9px 10px" }}>Phân tích →</button>
       </div>
@@ -1631,7 +1740,7 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
         </button>
       </div>
       <div style={{ fontSize: 12.5, color: C.textFaint, marginBottom: 10, lineHeight: 1.5 }}>
-        Mỗi coin được kiểm tra trên CẢ 3 khung (15 phút, 1 giờ, 4 giờ) — chỉ cần đạt <b style={{ color: C.bull }}>LONG</b> ở 1 trong 3 khung là hiện ra, lấy khung có điểm cao nhất làm đại diện (nhãn "Khung..." trên mỗi dòng cho biết khung nào đã kích hoạt). Chỉ hiện coin có target đạt tối thiểu {minTargetPct}% (bạn chỉnh được bên dưới). Biên độ tính từ dao động cao/thấp <b>thật</b> trong 24h qua. Nguồn: watchlist của bạn + nhóm coin khối lượng lớn trên Binance. <b style={{ color: C.blue }}>Coin có biên độ vượt {rangeMax}% vẫn được xét nếu lọt Top 20 khối lượng giao dịch Binance hoặc OKX</b> — thanh khoản lớn thật sự, không chỉ là biến động giá ảo — các coin này có nhãn riêng để phân biệt với điều kiện lọc chuẩn. Danh sách này giống hệt nhau ở cả 2 tab.
+        Mỗi coin được kiểm tra trên CẢ 3 khung (15 phút, 1 giờ, 4 giờ) — chỉ cần đạt <b style={{ color: C.bull }}>LONG</b> ở 1 trong 3 khung là hiện ra, lấy khung có điểm cao nhất làm đại diện (nhãn "Khung..." trên mỗi dòng cho biết khung nào đã kích hoạt). Chỉ hiện coin có target đạt tối thiểu {minTargetPct}% (bạn chỉnh được bên dưới). Biên độ tính từ dao động cao/thấp <b>thật</b> trong 24h qua. Nguồn: watchlist của bạn + nhóm coin khối lượng lớn trên Binance + Top 20 khối lượng OKX. <b style={{ color: C.blue }}>Coin có biên độ vượt {rangeMax}% vẫn được xét nếu lọt Top 20 khối lượng giao dịch Binance hoặc OKX</b> — thanh khoản lớn thật sự, không chỉ là biến động giá ảo — các coin này có nhãn riêng để phân biệt với điều kiện lọc chuẩn. Danh sách này giống hệt nhau ở cả 2 tab.
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
         <span style={{ fontSize: 12, color: C.textFaint }}>Khung mặc định khi bấm "Phân tích →"</span>
@@ -1661,9 +1770,10 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
         Hiện cả <span style={{ color: C.amber }}>BREAKOUT NÓNG</span> (xu hướng/volume mạnh nhưng quá mua — rủi ro cao hơn, tự chịu trách nhiệm nếu vào lệnh)
       </label>
       {error && <div style={{ fontSize: 13, color: C.bear, marginBottom: 10 }}>{error}</div>}
-      {scanning && results.length === 0 && tier2.length === 0 ? (
+      {okxDown && <div style={{ fontSize: 12, color: C.amber, marginBottom: 10 }}>⚠ Lượt quét này không lấy được dữ liệu OKX — điều kiện "Top 20 khối lượng" chỉ đang xét phía Binance. Bấm "Quét lại" để thử lại.</div>}
+      {scanning && results.length === 0 && tier2.length === 0 && watch.length === 0 ? (
         <div style={{ color: C.textFaint, fontSize: 13 }}>Đang quét cả 3 khung cho từng coin (có thể mất 30-90 giây tùy số coin đạt biên độ)...</div>
-      ) : results.length === 0 && tier2.length === 0 ? (
+      ) : results.length === 0 && tier2.length === 0 && watch.length === 0 ? (
         <div>
           <div style={{ color: C.textFaint, fontSize: 13, marginBottom: diag ? 10 : 0 }}>Hiện không có coin nào vừa đạt biên độ {rangeMin}-{rangeMax}% vừa có tín hiệu LONG (ở bất kỳ khung nào trong 15m/1h/4h) vừa đạt target ≥{minTargetPct}% lúc này. Bấm "Quét lại" để kiểm tra lại.</div>
           {diag && (
@@ -1688,6 +1798,7 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {results.map((t, idx) => renderRow(t, idx, false))}
+          {results.length === 0 && <div style={{ fontSize: 12.5, color: C.textFaint }}>Chưa có coin đạt LONG + target ≥{minTargetPct}% lúc này — bên dưới là các nhóm tham khảo/theo dõi (không phải khuyến nghị mua).</div>}
           {results.length > 0 && <div style={{ fontSize: 11.5, color: C.textFaint, marginTop: 2 }}>⏱ Thời gian giữ lệnh dự kiến = ước tính thống kê dựa trên biến động trung bình mỗi nến (ATR) đến khi chạm target. Lời/lỗ dự kiến tính theo đúng % target/stop của tín hiệu — cả hai đều là ước tính dựa trên kịch bản, KHÔNG phải cam kết.</div>}
 
           {tier2.length > 0 && (
@@ -1700,6 +1811,20 @@ function DayTradeCard({ results, tier2, scanning, error, scanDayTrade, setCoinIn
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {tier2.map((t, idx) => renderRow(t, idx, true))}
+              </div>
+            </div>
+          )}
+
+          {watch.length > 0 && (
+            <div style={{ marginTop: 10, paddingTop: 14, borderTop: `1px dashed ${C.borderLight}` }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 10 }}>
+                <Icon name="info" size={14} color={C.blue} />
+                <div style={{ fontSize: 12.5, color: C.textDim, lineHeight: 1.6 }}>
+                  <b style={{ color: C.blue }}>Coin mạnh vượt biên độ {rangeMax}% — Top 20 khối lượng Binance/OKX nhưng CHƯA đạt LONG.</b> Sau nhịp tăng mạnh, RSI/BOLL thường bị phạt "quá mua" nên điểm chưa đủ ngưỡng. Hiện ra đây để bạn không bỏ sót coin tăng tốt, ghi đúng trạng thái thật; <b>không phải khuyến nghị mua</b>.
+                </div>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {watch.map((t, idx) => renderRow(t, idx, "watch"))}
               </div>
             </div>
           )}
@@ -1784,7 +1909,7 @@ function OverviewTab({ tickers, watchlist, setWatchlist, topVolume, topVolBoll, 
                   </div>
                 </div>
                 <div style={{ fontSize: 11.5, color: C.textFaint, paddingLeft: 30 }}>
-                  {topVolBollScanning && boll === undefined ? "Đang quét chu kỳ BOLL..." : boll ? `Chu kỳ BOLL (1H, TB 7 ngày): ~${formatDuration(boll.avgMinutes)} (${boll.count} chu kỳ)` : "Chu kỳ BOLL: chưa có chu kỳ LB→UB hoàn chỉnh nào trong 7 ngày qua"}
+                  {topVolBollScanning && boll === undefined ? "Đang quét chu kỳ BOLL..." : boll ? `Chu kỳ BOLL (1H, TB 7 ngày): ${formatDuration(boll.avgMinutes)} (${boll.count} chu kỳ)` : "Chu kỳ BOLL: chưa có chu kỳ LB→UB hoàn chỉnh nào trong 7 ngày qua"}
                 </div>
               </div>
             );
@@ -1933,9 +2058,18 @@ function ActionPlanTab({ coinInput, setCoinInput, runAnalysis, analyzing, analys
               <span>Biên độ 24h thực tế: <b style={{ color: C.text }}>{analysis.rangePct24h.toFixed(1)}%</b></span>
               {analysis.rangePct24h >= rangeMin && analysis.rangePct24h <= rangeMax ? (
                 <Pill tone="bull">Nằm trong {rangeMin}-{rangeMax}% đang lọc cho danh sách gợi ý</Pill>
-              ) : (
-                <Pill tone="amber">Ngoài khoảng {rangeMin}-{rangeMax}% đang lọc — đây là lý do coin này không xuất hiện trong danh sách gợi ý dù tín hiệu có thể tốt</Pill>
-              )}
+              ) : (() => {
+                // v3.1: nhãn phải khớp với điều kiện mở rộng Top 20 khối lượng (trước đây vẫn báo "bị loại" dù coin được xét).
+                const v = dayTradeDiag && dayTradeDiag.volTop20;
+                const onB = !!(v && v.binance.includes(analysis.symbol)), onO = !!(v && v.okx.includes(analysis.symbol));
+                if (analysis.rangePct24h > rangeMax && (onB || onO)) {
+                  return <Pill tone="blue">Vượt {rangeMax}% nhưng thuộc Top 20 khối lượng {onB && onO ? "Binance & OKX" : onB ? "Binance" : "OKX"} — vẫn được xét: hiện ở mục LONG nếu đạt, hoặc mục "Coin mạnh vượt biên độ" nếu chưa đạt LONG</Pill>;
+                }
+                if (analysis.rangePct24h > rangeMax && !v) {
+                  return <Pill tone="amber">Vượt {rangeMax}% — đang kiểm tra Top 20 khối lượng Binance/OKX (bấm "Quét lại" ở danh sách gợi ý nếu chưa thấy)</Pill>;
+                }
+                return <Pill tone="amber">Ngoài khoảng {rangeMin}-{rangeMax}% đang lọc{analysis.rangePct24h > rangeMax ? " và không thuộc Top 20 khối lượng Binance/OKX" : ""} — đây là lý do coin này không xuất hiện trong danh sách gợi ý dù tín hiệu có thể tốt</Pill>;
+              })()}
             </div>
           )}
 
@@ -1948,6 +2082,7 @@ function ActionPlanTab({ coinInput, setCoinInput, runAnalysis, analyzing, analys
                 <MetricBox label="Tỷ lệ R:R" value={analysis.rr ? `1 : ${analysis.rr}` : "—"} icon={<Icon name="activity" size={14} color={C.amber} />} />
                 <MetricBox label="Thời gian giữ lệnh dự kiến" value={formatDuration(analysis.estHoldMinutes)} icon={<Icon name="info" size={14} color={C.textDim} />} />
               </div>
+              <div style={{ marginTop: 12 }}><BollScenarioNote t={analysis} plannedCapital={plannedCapital} /></div>
 
               <div style={{ marginTop: 20, padding: 14, background: C.surface2, borderRadius: 10 }}>
                 <SectionLabel>Khối lượng lệnh theo vốn bạn đã nhập ({usd(plannedCapital)})</SectionLabel>
@@ -1994,6 +2129,7 @@ function ActionPlanTab({ coinInput, setCoinInput, runAnalysis, analyzing, analys
                 <MetricBox label="Tỷ lệ R:R tham khảo" value={analysis.rr ? `1 : ${analysis.rr}` : "—"} icon={<Icon name="activity" size={14} color={C.amber} />} />
                 <MetricBox label="Thời gian giữ dự kiến" value={formatDuration(analysis.estHoldMinutes)} icon={<Icon name="info" size={14} color={C.textDim} />} />
               </div>
+              <div style={{ marginTop: 12 }}><BollScenarioNote t={analysis} plannedCapital={plannedCapital} /></div>
               <div style={{ marginTop: 14, padding: 14, background: C.surface2, border: `1px dashed ${C.borderLight}`, borderRadius: 10 }}>
                 <SectionLabel>Nếu tự quyết định vào lệnh theo tham khảo này (vốn {usd(plannedCapital)})</SectionLabel>
                 <div style={{ display: "flex", gap: 24, flexWrap: "wrap", fontFamily: "'JetBrains Mono', monospace", fontSize: 13.5 }}>
